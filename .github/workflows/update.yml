@@ -2,7 +2,8 @@ name: Auto Update Podcast Feed
 
 on:
   schedule:
-    - cron: '*/15 * * * *' # Prüft alle 15 Minuten
+      - cron: '7,23,39,53 * * * *' # Prüft ca. alle 15 Min. abseits der Hauptzeiten
+
   workflow_dispatch:      # Erlaubt manuellen Start
 
 jobs:
