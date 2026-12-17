@@ -44,6 +44,20 @@ def clean_xml_content(xml_text):
     )
     return xml_text.replace("t500x500", "t3000x3000")
 
+def replace_tag_if_changed(item_xml, tag, new_inner_text):
+    """Ersetzt den Inhalt eines Tags im bestehenden <item>, falls er sich geändert hat."""
+    pattern = rf"<{re.escape(tag)}(?:\s[^>]*)?>.*?</{re.escape(tag)}>"
+    old_match = re.search(pattern, item_xml, flags=re.DOTALL)
+    if not old_match:
+        return item_xml, False
+
+    new_block = f"<{tag}><![CDATA[{new_inner_text}]]></{tag}>"
+    if old_match.group(0) == new_block:
+        return item_xml, False
+
+    updated_xml = re.sub(pattern, lambda _: new_block, item_xml, count=1, flags=re.DOTALL)
+    return updated_xml, True
+
 # 1. Aktuellen SoundCloud-Feed laden
 req = urllib.request.Request(SC_FEED_URL, headers={"User-Agent": "Mozilla/5.0"})
 with urllib.request.urlopen(req) as resp:
@@ -74,27 +88,41 @@ def process_feed(file_path, filter_20min=False):
     existing_guids = re.findall(r"<guid[^>]*>(.*?)</guid>", content, re.DOTALL)
     existing_ids = {extract_track_id(g) for g in existing_guids if g.strip()}
 
+    sc_updates = {}
     new_items = []
     for item in channel_sc.findall("item"):
         guid_el = item.find("guid")
-        guid_raw = guid_el.text.strip() if guid_el is not None else ""
+        guid_raw = guid_el.text.strip() if guid_el is not None and guid_el.text else ""
         track_id = extract_track_id(guid_raw)
 
-        if not track_id or track_id in existing_ids:
+        if not track_id:
             continue
 
-        dur_el = item.find("itunes:duration", ns)
-        dur_sec = parse_duration(dur_el.text.strip()) if dur_el is not None else 0
-
-        if filter_20min and dur_sec < 1200:
-            continue
-
-        title = item.find("title").text or ""
+        title_el = item.find("title")
+        title = title_el.text if title_el is not None and title_el.text else ""
         desc_el = item.find("description")
         desc = desc_el.text if desc_el is not None and desc_el.text else title
         # Verhindere defekte CDATA-Blöcke
         clean_desc = desc.replace("]]>", "]]&gt;")
-        
+
+        summary_el = item.find("itunes:summary", ns)
+        clean_summary = (
+            summary_el.text.replace("]]>", "]]&gt;")
+            if summary_el is not None and summary_el.text
+            else None
+        )
+
+        # Für bestehende Episoden die aktuelle Beschreibung merken
+        if track_id in existing_ids:
+            sc_updates[track_id] = (clean_desc, clean_summary)
+            continue
+
+        dur_el = item.find("itunes:duration", ns)
+        dur_sec = parse_duration(dur_el.text.strip()) if dur_el is not None and dur_el.text else 0
+
+        if filter_20min and dur_sec < 1200:
+            continue
+
         pub_date_el = item.find("pubDate")
         pub_date = pub_date_el.text if pub_date_el is not None and pub_date_el.text else ""
 
@@ -119,6 +147,43 @@ def process_feed(file_path, filter_20min=False):
     </item>"""
         new_items.append(item_xml)
         existing_ids.add(track_id)
+
+    # Beschreibungen bestehender Episoden aktualisieren (guid/enclosure/pubDate bleiben unberührt)
+    updated_count = 0
+    if sc_updates:
+        def update_existing_item(match):
+            nonlocal updated_count
+            item_xml = match.group(0)
+            g = re.search(r"<guid[^>]*>(.*?)</guid>", item_xml, re.DOTALL)
+            if not g:
+                return item_xml
+
+            t_id = extract_track_id(g.group(1))
+            if t_id not in sc_updates:
+                return item_xml
+
+            new_desc, new_summary = sc_updates[t_id]
+            changed = False
+
+            item_xml, desc_changed = replace_tag_if_changed(item_xml, "description", new_desc)
+            if desc_changed:
+                changed = True
+
+            if new_summary is not None:
+                item_xml, summary_changed = replace_tag_if_changed(item_xml, "itunes:summary", new_summary)
+                if summary_changed:
+                    changed = True
+
+            if changed:
+                updated_count += 1
+            return item_xml
+
+        content = re.sub(
+            r"<item(?:\s[^>]*)?>.*?</item>",
+            update_existing_item,
+            content,
+            flags=re.DOTALL,
+        )
 
     extra_archive = []
     if not filter_20min:
@@ -147,6 +212,8 @@ def process_feed(file_path, filter_20min=False):
 
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(content)
+
+    print(f"{file_path}: {len(new_items)} neu, {updated_count} Beschreibung(en) aktualisiert, {len(extra_archive)} aus Archiv ergänzt.")
 
 process_feed(ALL_TRACKS_FILE, filter_20min=False)
 process_feed(PODCAST_20MIN_FILE, filter_20min=True)
