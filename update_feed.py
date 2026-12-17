@@ -1,6 +1,7 @@
 import urllib.request
 import xml.etree.ElementTree as ET
 import re
+from xml.sax.saxutils import escape
 
 SC_FEED_URL = "https://feeds.soundcloud.com/users/soundcloud:users:173046334/sounds.rss"
 ARCHIV_URL = "https://raw.githubusercontent.com/KataHaifisch/podcastamazon/main/katahaifisch_archiv.xml"
@@ -58,6 +59,32 @@ def replace_tag_if_changed(item_xml, tag, new_inner_text):
     updated_xml = re.sub(pattern, lambda _: new_block, item_xml, count=1, flags=re.DOTALL)
     return updated_xml, True
 
+def replace_image_if_changed(item_xml, new_img_url):
+    """Ersetzt oder ergänzt <itunes:image href="..."/> im bestehenden <item>, falls sich die URL geändert hat."""
+    if not new_img_url:
+        return item_xml, False
+
+    pattern = r"<itunes:image\b[^>]*(?:/>|>\s*</itunes:image>)"
+    old_match = re.search(pattern, item_xml, flags=re.DOTALL)
+    new_block = f'<itunes:image href="{new_img_url}"/>'
+
+    if old_match:
+        href_match = re.search(r'href\s*=\s*(["\'])(.*?)\1', old_match.group(0))
+        old_url = href_match.group(2) if href_match else ""
+        if old_url == new_img_url:
+            return item_xml, False
+        updated_xml = re.sub(pattern, lambda _: new_block, item_xml, count=1, flags=re.DOTALL)
+        return updated_xml, True
+
+    # Falls im bestehenden <item> noch kein <itunes:image> vorhanden war, sauber vor </item> einfügen
+    updated_xml = re.sub(
+        r"([ \t]*)</item>",
+        lambda m: f"{m.group(1)}  {new_block}\n{m.group(1)}</item>",
+        item_xml,
+        count=1,
+    )
+    return updated_xml, (updated_xml != item_xml)
+
 # 1. Aktuellen SoundCloud-Feed laden
 req = urllib.request.Request(SC_FEED_URL, headers={"User-Agent": "Mozilla/5.0"})
 with urllib.request.urlopen(req) as resp:
@@ -112,9 +139,14 @@ def process_feed(file_path, filter_20min=False):
             else None
         )
 
-        # Für bestehende Episoden die aktuelle Beschreibung merken
+        img = item.find("itunes:image", ns)
+        img_url = img.attrib.get("href", "").strip() if img is not None else ""
+        img_url = img_url.replace("t500x500", "t3000x3000")
+        img_url = escape(img_url, {'"': "&quot;"}) if img_url else ""
+
+        # Für bestehende Episoden aktuelle Beschreibung und aktuelles Cover merken
         if track_id in existing_ids:
-            sc_updates[track_id] = (clean_desc, clean_summary)
+            sc_updates[track_id] = (clean_desc, clean_summary, img_url)
             continue
 
         dur_el = item.find("itunes:duration", ns)
@@ -130,10 +162,6 @@ def process_feed(file_path, filter_20min=False):
         raw_enc_url = enc.attrib.get("url", "") if enc is not None else ""
         enc_url = format_op3_url(raw_enc_url)
 
-        img = item.find("itunes:image", ns)
-        img_url = img.attrib.get("href", "") if img is not None else ""
-        img_url = img_url.replace("t500x500", "t3000x3000")
-
         canonical_guid = f"tag:soundcloud,2010:tracks/{track_id}"
 
         item_xml = f"""    <item>
@@ -148,11 +176,12 @@ def process_feed(file_path, filter_20min=False):
         new_items.append(item_xml)
         existing_ids.add(track_id)
 
-    # Beschreibungen bestehender Episoden aktualisieren (guid/enclosure/pubDate bleiben unberührt)
-    updated_count = 0
+    # Beschreibungen und Cover bestehender Episoden aktualisieren (guid/enclosure/pubDate bleiben unberührt)
+    updated_desc_count = 0
+    updated_img_count = 0
     if sc_updates:
         def update_existing_item(match):
-            nonlocal updated_count
+            nonlocal updated_desc_count, updated_img_count
             item_xml = match.group(0)
             g = re.search(r"<guid[^>]*>(.*?)</guid>", item_xml, re.DOTALL)
             if not g:
@@ -162,20 +191,25 @@ def process_feed(file_path, filter_20min=False):
             if t_id not in sc_updates:
                 return item_xml
 
-            new_desc, new_summary = sc_updates[t_id]
-            changed = False
+            new_desc, new_summary, new_img_url = sc_updates[t_id]
+            desc_changed = False
 
-            item_xml, desc_changed = replace_tag_if_changed(item_xml, "description", new_desc)
-            if desc_changed:
-                changed = True
+            item_xml, d_ch = replace_tag_if_changed(item_xml, "description", new_desc)
+            if d_ch:
+                desc_changed = True
 
             if new_summary is not None:
-                item_xml, summary_changed = replace_tag_if_changed(item_xml, "itunes:summary", new_summary)
-                if summary_changed:
-                    changed = True
+                item_xml, s_ch = replace_tag_if_changed(item_xml, "itunes:summary", new_summary)
+                if s_ch:
+                    desc_changed = True
 
-            if changed:
-                updated_count += 1
+            if desc_changed:
+                updated_desc_count += 1
+
+            item_xml, img_changed = replace_image_if_changed(item_xml, new_img_url)
+            if img_changed:
+                updated_img_count += 1
+
             return item_xml
 
         content = re.sub(
@@ -213,7 +247,12 @@ def process_feed(file_path, filter_20min=False):
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(content)
 
-    print(f"{file_path}: {len(new_items)} neu, {updated_count} Beschreibung(en) aktualisiert, {len(extra_archive)} aus Archiv ergänzt.")
+    print(
+        f"{file_path}: {len(new_items)} neu, "
+        f"{updated_desc_count} Beschreibung(en) aktualisiert, "
+        f"{updated_img_count} Cover aktualisiert, "
+        f"{len(extra_archive)} aus Archiv ergänzt."
+    )
 
 process_feed(ALL_TRACKS_FILE, filter_20min=False)
 process_feed(PODCAST_20MIN_FILE, filter_20min=True)
